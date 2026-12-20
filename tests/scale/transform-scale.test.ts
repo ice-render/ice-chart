@@ -13,8 +13,9 @@ describe('percent / indexed / invert 比例尺', () => {
     expect(formatTick(110, scale, 0)).toBe('10%');
     expect(formatTick(100, scale, 0)).toBe('0%');
     const pcts = scale.ticks(5).map((v) => (v / 100 - 1) * 100);
-    // 刻度值是整齐的百分比（±0.001 内为 2.5 的倍数）
-    for (const pct of pcts) expect(Math.abs(pct / 2.5 - Math.round(pct / 2.5))).toBeLessThan(1e-6);
+    // 刻度值是整齐的百分比（0.05 的倍数），且 8 档请求下不会只剩两三个刻度
+    for (const pct of pcts) expect(Math.abs(pct / 0.05 - Math.round(pct / 0.05))).toBeLessThan(1e-6);
+    expect(scale.ticks(8).length).toBeGreaterThanOrEqual(5);
   });
 
   it('indexed：基期 = 100；无 baseValue 时用域下限', () => {

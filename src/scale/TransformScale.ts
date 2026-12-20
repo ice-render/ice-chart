@@ -45,7 +45,22 @@ export class TransformScale implements Scale {
   }
 
   public ticks(count = 5): number[] {
-    return this.linear.ticks(count).map((v) => this.from(v));
+    // 百分比空间里用更细的 1/2/2.5/5 梯子：涨跌幅的跨度通常只有 1~3%，用 LinearScale 的 1/2/5 梯子
+    // 容易一步 0.5% 只剩两三个刻度（实测 3 个）；这里把档距压到目标档数附近。
+    const [d0, d1] = this.linear.domain;
+    const span = d1 - d0;
+    if (!(span > 0)) return [];
+    const raw = span / Math.max(1, count);
+    const magnitude = Math.pow(10, Math.floor(Math.log10(raw)));
+    const residual = raw / magnitude;
+    const factor = residual <= 1 ? 1 : residual <= 2 ? 2 : residual <= 2.5 ? 2.5 : residual <= 5 ? 5 : 10;
+    const step = factor * magnitude;
+    const out: number[] = [];
+    const start = Math.ceil(d0 / step - 1e-9) * step;
+    for (let v = start; v <= d1 + step * 1e-6 && out.length < 1000; v += step) {
+      out.push(this.from(Number(v.toFixed(10))));
+    }
+    return out;
   }
 
   public bandwidth(): number {
@@ -58,7 +73,12 @@ export class TransformScale implements Scale {
 
   public step(): number {
     const ticks = this.linear.ticks(5);
-    return ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) : 0;
+    const span = this.linear.domain[1] - this.linear.domain[0];
+    if (!(span > 0) || ticks.length < 2) return 0;
+    // 与 ticks() 的细梯子保持同一档距（format 用它决定小数位）
+    const own = this.ticks(5);
+    if (own.length > 2) return Math.abs(this.to(own[1]) - this.to(own[0]));
+    return Math.abs(ticks[1] - ticks[0]);
   }
 
   public isBand(): boolean {
