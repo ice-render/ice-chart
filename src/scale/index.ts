@@ -5,3 +5,4 @@ export { LinearScale } from './LinearScale';
 export { BandScale } from './BandScale';
 export { TimeScale } from './TimeScale';
 export { LogScale } from './LogScale';
+export { TransformScale } from './TransformScale';

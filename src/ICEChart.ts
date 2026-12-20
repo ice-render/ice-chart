@@ -2054,6 +2054,8 @@ export class ICEChart {
       ys: norm.yAxes.map((axis) =>
         createScale(axis.type, axis.domain, [Math.max(1, panel.height), 0], {
           logBase: axis.option.logBase,
+          invert: axis.option.invert,
+          baseValue: axis.option.baseValue,
         })
       ),
     }));

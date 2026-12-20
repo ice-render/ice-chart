@@ -1632,7 +1632,7 @@ function buildVirtualGrid(option: SeriesOption, seriesIndex: number): SeriesGrid
 }
 
 /** 推断 x 轴类型：显式配置优先，其次是「有柱状图 → 类目」。 */
-function resolveXAxisType(option: AxisOption, series: InternalSeries[]): 'linear' | 'category' | 'time' | 'log' {
+function resolveXAxisType(option: AxisOption, series: InternalSeries[]): 'linear' | 'category' | 'time' | 'log' | 'percent' | 'indexed' {
   if (option.type) return option.type;
   if (
     series.some(

@@ -78,7 +78,7 @@ export interface SeriesGridData {
   values: ArrayLike<number>;
 }
 
-export type ScaleType = 'linear' | 'category' | 'time' | 'log';
+export type ScaleType = 'linear' | 'category' | 'time' | 'log' | 'percent' | 'indexed';
 
 /** 内置系列类型。 */
 export type BuiltinSeriesType =
@@ -385,7 +385,12 @@ export interface RadarOption {
 }
 
 export interface AxisOption {
+  /** 比例尺类型：linear / log / percent（相对基期的百分比）/ indexed（基期=100）/ category / time。 */
   type?: ScaleType;
+  /** percent / indexed 的基期（原始值）；不给用数据域下限。 */
+  baseValue?: number;
+  /** 反转数值轴方向（上下翻转；linear / log / percent / indexed 生效）。 */
+  invert?: boolean;
   /**
    * 类目轴直接声明类目。
    * 横向柱状图就靠它：`yAxis: { type: 'category', data: ['华东', '华北'] }` + `xAxis: { type: 'value' }`。

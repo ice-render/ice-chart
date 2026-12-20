@@ -45,6 +45,8 @@ export function computeLayout(norm: NormalizedOption, ctx: any, canvas: Rect): C
   const yAxisLayouts: AxisLayout[] = norm.yAxes.map((axis) => {
     const scale = createScale(axis.type, axis.domain, [Math.max(1, canvas.height), 0], {
       logBase: axis.option.logBase,
+      invert: axis.option.invert,
+      baseValue: axis.option.baseValue,
     });
     return buildAxisLayout(norm, 'y', axis, scale, ctx);
   });
