@@ -2,6 +2,7 @@ import { LinearScale } from './LinearScale';
 import { BandScale } from './BandScale';
 import { TimeScale } from './TimeScale';
 import { LogScale } from './LogScale';
+import { TransformScale } from './TransformScale';
 import type { ScaleType } from '../types';
 
 /**
@@ -38,6 +39,10 @@ export interface CreateScaleOptions {
   paddingInner?: number;
   paddingOuter?: number;
   logBase?: number;
+  /** 反转数值轴（上下翻转）。 */
+  invert?: boolean;
+  /** percent / indexed 的基期；不给用域下限。 */
+  baseValue?: number;
   /** 时间刻度的期望数量。 */
   tickCount?: number;
   /**
@@ -64,15 +69,23 @@ export function createScale(
   range: [number, number],
   options: CreateScaleOptions = {}
 ): Scale {
+  const effectiveRange: [number, number] = options.invert ? [range[1], range[0]] : range;
   switch (type) {
     case 'category':
       return new BandScale(domain, range, options);
     case 'time':
       return new TimeScale(domain as [number, number], range, options);
     case 'log':
-      return new LogScale(domain as [number, number], range, options);
+      return new LogScale(domain as [number, number], effectiveRange, options);
+    case 'percent':
+    case 'indexed': {
+      const rawBase = Number(options.baseValue);
+      const fallback = Number(domain[0]);
+      const base = isFinite(rawBase) && rawBase > 0 ? rawBase : isFinite(fallback) && fallback > 0 ? fallback : 1;
+      return new TransformScale(type, domain as [number, number], effectiveRange, base);
+    }
     case 'linear':
     default:
-      return new LinearScale(domain as [number, number], range);
+      return new LinearScale(domain as [number, number], effectiveRange);
   }
 }

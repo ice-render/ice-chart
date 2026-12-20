@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### 新增：数值轴比例尺 percent / indexed 与 invert
+
+- `ScaleType` 新增 `percent`（相对基期百分比）与 `indexed`（基期 = 100）；`AxisOption` 新增 `baseValue`（基期，缺省用域下限）与 `invert`（上下翻转数值轴）。
+- 新增 `src/scale/TransformScale.ts`：域仍是原始值，`map / invert / fractionOf / valueAtFraction` 内部按基期换算；`ticks()` 在百分比空间取整后换回原始值（真刻度，不是仅改标签）；`format()` 输出 `xx%` / 索引值。
+- `createScale` 支持 `invert`（翻转 range，线性 / 对数 / percent / indexed 通用）与 `percent / indexed` 分支；`layout.ts` 与 `ICEChart.ts` 创建 y 比例尺时透传 `axis.option.invert / baseValue`；`formatTick` 对两种新比例尺走 `scale.format()`。
+- 测试：`tests/scale/transform-scale.test.ts`（3 条）；上游全量 `tsc --noEmit` + jest **76 套 681 条**全绿。
+
+
+## [Unreleased]
+
 > 下一个版本发布前，改动在这里累积。
 
 ## [0.30.19] - 2026-09-25

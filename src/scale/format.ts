@@ -32,6 +32,9 @@ export function formatTick(
   if (scale.type === 'time') {
     return scale.format(value, index);
   }
+  if (scale.type === 'percent' || scale.type === 'indexed') {
+    return scale.format(value, index);
+  }
   if (scale.type === 'linear' || scale.type === 'log') {
     return formatNumberTick(Number(value), tickStep(scale));
   }

@@ -786,7 +786,7 @@ export function gridAccessors(
 
 export interface InternalAxis {
   option: AxisOption;
-  type: 'linear' | 'category' | 'time' | 'log';
+  type: 'linear' | 'category' | 'time' | 'log' | 'percent' | 'indexed';
   domain: any[];
   scale: Scale | null;
   /** 轴下标：x 轴恒为 0；y 轴对应 option.yAxis 数组下标。 */
