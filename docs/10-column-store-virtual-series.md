@@ -118,6 +118,13 @@ series: [{ type: 'scatter', virtual: true, data: [1, 3, 5, ...] }]
   数值列系列上不再 concat + 全量重建，而是「写 1 个槽位 + 挪一次起点」。
   与连续列是同一件事的两种物理布局，所以**共用同一组访问器** ——
   但它的物理下标 ≠ 逻辑下标，直读 `ring.x[i]` 会在绕回之后读到别的点。
+- **类目轴上的惰性原始点（`SeriesRawPoints`，K 线 / 量柱 / 均线这类自定义系列）**：
+  类目 x 是字符串、`xMonotonic`（数值单调）恒为 false，所以另维护 `categoryMonotonic`
+  （逻辑 x 序列按 `categorySeq` 不降；建表 / 环形追加 / 重扫时维护，保守只多 false）。
+  `SeriesBase.virtualVisibleWindow` 在 band 轴下用它二分出可见下标窗口，`BarSeries` 的
+  稠密判定、稠密聚合、非稠密绘制与命中都只扫这个窗口；虚拟系列的 `effective` 值为
+  `effectiveTopAt / effectiveBaseAt` 按需现算（不物化 1M 长度的 typed array）。
+  `xFrom` 在派生系列比来源短、且 raw 类目表是来源的逐项前缀时同样从类目合并里摘掉。
 - **亿级数据是分块按需加载**（`SeriesChunks`）：`data: { sizes, rangeOf, yDomain, loadChunk }`，
   图表只让「可见窗口覆盖的块」驻留（`maxResidentChunks`，LRU），未驻留的点读出来是「没有值」。
   两条声明式要求不是洁癖：`rangeOf` 让窗口定位**不必先加载**，`yDomain` 让坐标轴**不随加载漂移**

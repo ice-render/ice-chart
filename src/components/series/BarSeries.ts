@@ -24,7 +24,23 @@ export class BarSeries extends SeriesBase {
   private denseLow = new Float64Array(0);
   private denseHigh = new Float64Array(0);
   private denseSeen = new Uint8Array(0);
+  /** 每列最后落进样本的下标（颜色取它的取色规则，与逐根绘制同口径）。 */
+  private denseLast = new Int32Array(0);
   private denseLimit = 0;
+
+  /**
+   * 当前可见下标窗口 [from, to]（含端点）。
+   *
+   * 虚拟（惰性原始点）系列在类目轴缩放后只覆盖可见类目那一段（`virtualVisibleWindow`），
+   * 非虚拟系列 / 非单调数据仍是全量 —— 与改前逐项相同。
+   */
+  private visibleRange(pad = 1): { from: number; to: number } {
+    const n = this.series.pointCount;
+    if (!n) return { from: 0, to: -1 };
+    if (!this.series.virtual || !this.coord) return { from: 0, to: n - 1 };
+    const win = this.virtualVisibleWindow(pad);
+    return { from: win.i0, to: win.i1 };
+  }
 
   /** 横向柱状图：类目在 y 轴上（排行榜最常见的形式）。 */
   private isHorizontal(): boolean {
@@ -70,10 +86,10 @@ export class BarSeries extends SeriesBase {
     // `DataPoint` 对象，100 万根就是 100 万个短命对象（实测 rebuildPixels 704ms/3s）。
     const xValue = this.series.xValueAt(index);
     if (!coord || xValue === undefined) return null;
-    // 纯几何函数：不触发 rebuildPixels（否则 rebuildPixels → barRectAt 会递归）
-    if (this.effective.length !== this.series.pointCount * 2) this.computeEffective();
-    const top = this.effective[index * 2 + 1];
-    const base = this.effective[index * 2];
+    // 纯几何函数：不触发 rebuildPixels（否则 rebuildPixels → barRectAt 会递归）；
+    // 虚拟系列按需现算有效值，不物化 100 万点的 effective 数组
+    const top = this.effectiveTopAt(index);
+    const base = this.effectiveBaseAt(index);
     if (!isFinite(top)) return null;
     if (this.isHorizontal()) {
       // 横向：类目在 y 轴（band），数值在 x 轴（value）
@@ -147,7 +163,7 @@ export class BarSeries extends SeriesBase {
     if (!rect || !coord) return rect;
     const amount = this.hoverBoost(index, 0.08, t) - 1;
     if (amount <= 0) return rect;
-    const base = this.effective[index * 2];
+    const base = this.effectiveBaseAt(index);
     if (this.isHorizontal()) {
       const grow = rect.width * amount;
       const growsRight = rect.x + rect.width / 2 >= coord.xScale.map(base);
@@ -176,8 +192,9 @@ export class BarSeries extends SeriesBase {
       this.endDraw();
       return;
     }
-    this.rebuildPixels();
-    for (let i = 0; i < this.series.pointCount; i++) {
+    if (!this.series.virtual) this.rebuildPixels();
+    const { from, to } = this.visibleRange(1);
+    for (let i = from; i <= to; i++) {
       const rect = this.barDrawRectAt(i);
       if (!rect || rect.height <= 0) continue;
       const color = this.barColorAt(i);
@@ -206,13 +223,14 @@ export class BarSeries extends SeriesBase {
     this.endDraw();
   }
 
-  /** 要不要走稠密模式：类目轴 + 一屏柱子数远超像素列数（亚像素）。 */
+  /** 要不要走稠密模式：类目轴 + **当前可见窗口**每像素列远超 2 根（亚像素）。 */
   private shouldDrawDense(coord: NonNullable<BarSeries['coord']>): boolean {
-    const n = this.series.pointCount;
     const width = Math.max(1, coord.plot.width);
     // 只有类目轴能按「下标比例」分列；数值轴上的柱子位置由值决定，抽样会改变摆放
     if (!coord.xScale.isBand()) return false;
-    return n / width > DENSE_BARS_PER_PIXEL;
+    const { from, to } = this.visibleRange(1);
+    const visible = Math.max(0, to - from + 1);
+    return visible / width > DENSE_BARS_PER_PIXEL;
   }
 
   /**
@@ -225,32 +243,47 @@ export class BarSeries extends SeriesBase {
    * 2. **命中与提示框不受影响**：`hitTestIndex` 仍然给出真实的柱子下标（见那里的稠密分支）。
    */
   private drawDense(coord: NonNullable<BarSeries['coord']>): void {
-    const n = this.series.pointCount;
     const plot = coord.plot;
-    // 稠密模式跳过了 `rebuildPixels`（那会物化每根一个的像素点），所以 effective 自己保证
-    if (this.effective.length !== n * 2) this.computeEffective();
+    const { from, to } = this.visibleRange(1);
+    const count = to - from + 1;
+    if (count <= 0) return;
     const limit = Math.max(1, Math.round(plot.width));
     if (this.denseLimit !== limit) {
       this.denseLow = new Float64Array(limit);
       this.denseHigh = new Float64Array(limit);
       this.denseSeen = new Uint8Array(limit);
+      this.denseLast = new Int32Array(limit);
       this.denseLimit = limit;
     }
     const low = this.denseLow;
     const high = this.denseHigh;
     const seen = this.denseSeen;
+    const last = this.denseLast;
     seen.fill(0);
-    const perPixel = n / limit;
+    const perPixel = count / limit;
     const stride = perPixel > DENSE_SAMPLES_PER_PIXEL ? Math.max(1, Math.floor(perPixel / DENSE_SAMPLES_PER_PIXEL)) : 1;
-    const scale = limit / n;
+    const scale = limit / count;
+    const band = coord.xScale.isBand();
     const ctx = this.ctx;
-    for (let i = 0; i < n; i += stride) {
-      const top = this.effective[i * 2 + 1];
-      const base = this.effective[i * 2];
+    /**
+     * 只扫**可见窗口**内的柱子（不是全量）：类目轴缩放后窗口只占一小段；
+     * 列号按 x 比例尺映射（类目轴 = 可见类目铺满绘图区），而不是「全量下标 × 比例」。
+     */
+    for (let i = from; i <= to; i += stride) {
+      const top = this.effectiveTopAt(i);
+      const base = this.effectiveBaseAt(i);
       if (!isFinite(top) || !isFinite(base)) continue;
-      const column = Math.max(0, Math.min(limit - 1, Math.floor(i * scale)));
+      let column: number;
+      if (band) {
+        const px = coord.xScale.map(this.series.xValueAt(i));
+        if (!isFinite(px)) continue;
+        column = Math.max(0, Math.min(limit - 1, Math.floor(px)));
+      } else {
+        column = Math.max(0, Math.min(limit - 1, Math.floor((i - from) * scale)));
+      }
       const lo = Math.min(base, top);
       const hi = Math.max(base, top);
+      last[column] = i;
       if (!seen[column]) {
         seen[column] = 1;
         low[column] = lo;
@@ -265,8 +298,7 @@ export class BarSeries extends SeriesBase {
     for (let column = 0; column < limit; column++) {
       if (!seen[column]) continue;
       // 颜色取该列**最后一根**的取色规则（与逐根绘制同一口径）
-      const last = Math.min(n - 1, Math.max(0, Math.ceil((column + 1) / scale) - 1));
-      const color = this.barColorAt(last);
+      const color = this.barColorAt(last[column]);
       // 组件本地坐标（比例尺的 range 已经从 0 起算，见 buildScales）
       const top = coord.yScale.map(high[column]);
       const bottom = coord.yScale.map(low[column]);
@@ -283,22 +315,26 @@ export class BarSeries extends SeriesBase {
    * 反推出下标，再验一根的矩形就够。非稠密（或数值轴）仍然逐根扫，保证语义不变。
    */
   public hitTestIndex(localX: number, localY: number): number {
-    const n = this.series.pointCount;
     const coord = this.coord;
-    if (coord && n && this.shouldDrawDense(coord)) {
-      const step = coord.plot.width / n;
+    if (!coord || !this.series.pointCount) return -1;
+    if (this.shouldDrawDense(coord)) {
+      const { from, to } = this.visibleRange(1);
+      const count = to - from + 1;
+      if (count <= 0) return -1;
+      const step = coord.plot.width / count;
       if (!(step > 0)) return -1;
-      const guess = Math.round(localX / step - 0.5);
+      const guess = from + Math.round(localX / step - 0.5);
       // 邻域各扫 2 根：柱宽可能大于步距（barWidth 显式给大时），也可能因取整落偏
-      for (let i = Math.max(0, guess - 2); i <= Math.min(n - 1, guess + 2); i++) {
+      for (let i = Math.max(from, guess - 2); i <= Math.min(to, guess + 2); i++) {
         const rect = this.barRectAt(i);
         if (!rect) continue;
         if (localX >= rect.x && localX <= rect.x + rect.width && localY >= rect.y && localY <= rect.y + rect.height) return i;
       }
       return -1;
     }
-    this.rebuildPixels();
-    for (let i = 0; i < n; i++) {
+    if (!this.series.virtual) this.rebuildPixels();
+    const { from, to } = this.visibleRange(1);
+    for (let i = from; i <= to; i++) {
       const rect = this.barRectAt(i);
       if (!rect) continue;
       if (localX >= rect.x && localX <= rect.x + rect.width && localY >= rect.y && localY <= rect.y + rect.height) {

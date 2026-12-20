@@ -1408,6 +1408,8 @@ function buildVirtualRawPoints(option: SeriesOption, seriesIndex: number): Serie
   let sMax = -Infinity;
   let monotonic = true;
   let prevX = -Infinity;
+  let categoryMonotonic = true;
+  let prevCategorySeq = -1;
   let hasSize = false;
   const categories: any[] = [];
   const categoryCounts = new Map<string, number>();
@@ -1415,11 +1417,16 @@ function buildVirtualRawPoints(option: SeriesOption, seriesIndex: number): Serie
   for (let i = 0; i < count; i++) {
     const parsed = readGenericPoint(raw[i], i, rule);
     const key = String(parsed.xValue);
-    if ((categoryCounts.get(key) ?? 0) === 0) {
+    const seen = categoryCounts.get(key) ?? 0;
+    if (seen === 0) {
       categories.push(parsed.xValue);
       categorySeq.set(key, categorySeq.size);
     }
-    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+    categoryCounts.set(key, seen + 1);
+    // 类目序单调：x 是类目字符串时数值单调恒为 false，可见窗口的二分靠这个标志
+    const seq = categorySeq.get(key) as number;
+    if (seq < prevCategorySeq) categoryMonotonic = false;
+    prevCategorySeq = seq;
     const x = Number(parsed.xValue);
     if (isFinite(x)) {
       if (x < xMin) xMin = x;
@@ -1457,6 +1464,7 @@ function buildVirtualRawPoints(option: SeriesOption, seriesIndex: number): Serie
     xDomain: [xMin, xMax],
     yDomain: isFinite(yMin) ? [yMin, yMax] : null,
     xMonotonic: monotonic,
+    categoryMonotonic,
     sizeExtent: hasSize ? (sMin === sMax ? [sMin, sMin + 1] : [sMin, sMax]) : null,
     categories,
     categoryCounts,
@@ -1905,9 +1913,10 @@ function sameCategories(a: SeriesRawPoints, b: SeriesRawPoints): boolean {
 /**
  * 把声明了 `xFrom` 的系列从类目合并里摘出去（见 `SeriesOption.xFrom`）。
  *
- * 一条声明只在「被引用的系列确实在、且两者点数相同」时生效 —— 应用抄错了只会退回合并
- * （慢一点），不会给出一张错的轴。派生系列（均线 / MACD / 成交量）在百万点规模下
- * 正是靠这条把「每帧 N 张 1M 表的合并」整个省掉。
+ * 两种情形可以摘：① 与被引用系列**等长**（契约：同一张 x 表，信任声明）；
+ * ② 比被引用系列短，但类目表是它的**逐项前缀**（派生系列落后于主系列时仍不改变合并域）。
+ * 其余情形退回合并（慢一点），不会给出一张错的轴。派生系列（均线 / MACD / 成交量）
+ * 在百万点规模下正是靠这条把「每帧 N 张 1M 表的合并」整个省掉。
  */
 function withoutAliasedX(series: InternalSeries[]): InternalSeries[] {
   const hasAlias = series.some((s) => {
@@ -1915,13 +1924,62 @@ function withoutAliasedX(series: InternalSeries[]): InternalSeries[] {
     return typeof from === 'string' && from.length > 0;
   });
   if (!hasAlias) return series;
+  const byId = new Map<string, InternalSeries>();
+  for (const item of series) {
+    if (item.id && !byId.has(item.id)) byId.set(item.id, item);
+  }
+  /** 顺着 xFrom 找到根来源（防环，最多 8 跳）；没有别名链时返回 null。 */
+  const rootOf = (item: InternalSeries): InternalSeries | null => {
+    let cur = item;
+    for (let hop = 0; hop < 8; hop++) {
+      const from = (cur.option as any) && (cur.option as any).xFrom;
+      if (typeof from !== 'string' || !from) return cur === item ? null : cur;
+      const next = byId.get(from);
+      if (!next || next === cur) return null;
+      cur = next;
+    }
+    return null;
+  };
   return series.filter((s) => {
     const from = (s.option as any) && (s.option as any).xFrom;
     if (typeof from !== 'string' || !from) return true;
-    const source = series.find((item) => item.id === from);
-    if (!source) return true;
-    return source.pointCount !== s.pointCount;
+    const source = byId.get(from);
+    if (!source || source === s) return true;
+    // 契约：直接来源与它等长 ⇒ 同一张 x 表（历史规则，信任声明）
+    if (source.pointCount === s.pointCount) return false;
+    const root = rootOf(s);
+    if (!root || root.pointCount < s.pointCount) return true;
+    /**
+     * 点数不齐（例如派生系列还没跟着追加 / 已被裁剪）：只要它的类目集合完全落在来源里，
+     * 丢掉它就不会改变合并域 —— 否则 `buildXDomain` 会退回到 2M 次 `String()` + 哈希合并
+     * （1M 根实测 ~90ms/次，是「只给 K 线 appendData」整条链路的大头）。
+     * raw 存储用「类目表逐项前缀」判定（类目表按首次出现顺序去重；是前缀 ⇒ 合并不进新类目、
+     * 顺序也不变），比对的是数组元素，不逐点解析原始对象；其它形态退回逐项比较 x 序列。
+     */
+    if (s.raw && root.raw) return !isRawCategoryPrefix(s.raw, root.raw);
+    return !isXSequencePrefix(s, root);
   });
+}
+
+/** `short.categories` 是否是 `long.categories` 的逐项前缀（`===`，不做字符串转换）。 */
+function isRawCategoryPrefix(short: { categories: any[] }, long: { categories: any[] }): boolean {
+  const a = short.categories;
+  const b = long.categories;
+  if (a.length > b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/** 两个系列的 x 序列：短的每一项是否与长的同下标逐项同一（`!==`）。 */
+function isXSequencePrefix(short: InternalSeries, long: InternalSeries): boolean {
+  const n = short.pointCount;
+  if (!n) return true;
+  for (let i = 0; i < n; i++) {
+    if (short.xValueAt(i) !== long.xValueAt(i)) return false;
+  }
+  return true;
 }
 
 /**

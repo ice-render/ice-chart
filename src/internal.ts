@@ -171,6 +171,15 @@ export interface SeriesRawPoints {
   xDomain: [number, number];
   yDomain: [number, number] | null;
   xMonotonic: boolean;
+  /**
+   * **类目序单调**：逻辑 x 序列按类目首次出现顺序（`categorySeq`）是否不降。
+   *
+   * 类目轴上的 x 是字符串（`Number('D123')` = NaN），`xMonotonic`（数值单调）恒为 false；
+   * 没有这个标志，`SeriesBase.virtualVisibleWindow` 只能放弃二分、每帧返回全量 `[0, n-1]`
+   * —— 1M 根下派生折线 / 量柱每帧全量扫描（实测单帧 16–20ms，纯 K 只要 1.7ms）。
+   * 保守维护：只可能多 false，不会多 true（头部淘汰不会把 false 翻回 true）。
+   */
+  categoryMonotonic: boolean;
   sizeExtent: [number, number] | null;
   /**
    * **去重后的 x 类目**（按首次出现顺序）与它们的出现次数 —— 增量维护。
@@ -499,9 +508,18 @@ export function refreshRawDomains(store: SeriesRawPoints): void {
   let sMax = -Infinity;
   let monotonic = true;
   let prevX = -Infinity;
+  let categoryMonotonic = true;
+  let prevCategorySeq = -1;
   let hasSize = false;
   for (let i = 0; i < store.length; i++) {
     const parsed = readGenericPointInto(rawItemAt(store, i), i, rule, scratch);
+    const key = String(parsed.xValue);
+    const seq = store.categorySeq.get(key);
+    if (seq === undefined) categoryMonotonic = false;
+    else {
+      if (seq < prevCategorySeq) categoryMonotonic = false;
+      prevCategorySeq = seq;
+    }
     const x = Number(parsed.xValue);
     if (isFinite(x)) {
       if (x < xMin) xMin = x;
@@ -524,6 +542,7 @@ export function refreshRawDomains(store: SeriesRawPoints): void {
   store.xDomain = isFinite(xMin) ? [xMin, xMax] : [0, Math.max(0, store.length - 1)];
   store.yDomain = isFinite(yMin) ? [yMin, yMax] : null;
   store.xMonotonic = monotonic;
+  store.categoryMonotonic = categoryMonotonic;
   store.sizeExtent = hasSize ? (sMin === sMax ? [sMin, sMin + 1] : [sMin, sMax]) : null;
 }
 
@@ -598,6 +617,8 @@ export function appendRawItems(store: SeriesRawPoints, items: any[], capacity: n
     store.categoryCounts = new Map();
     store.categorySeq = new Map();
     store.categoryNext = 0;
+    store.categoryMonotonic = true;
+    let prevSeq = -1;
     for (let i = 0; i < keep; i++) {
       const parsed = readGenericPointInto(rawItemAt(store, i), 0, rule, scratch);
       const key = String(parsed.xValue);
@@ -607,11 +628,14 @@ export function appendRawItems(store: SeriesRawPoints, items: any[], capacity: n
         store.categorySeq.set(key, store.categoryNext++);
       }
       store.categoryCounts.set(key, count + 1);
+      const seq = store.categorySeq.get(key) as number;
+      if (seq < prevSeq) store.categoryMonotonic = false;
+      prevSeq = seq;
     }
   }
   /** 逻辑下标 → 它当前对应的原始项（环形态下就是被覆盖/淘汰的那个）。 */
   const addCategory = (item: any): void => {
-    const parsed = readGenericPoint(item, 0, { type: store.type, xField: store.xField, yField: store.yField });
+    const parsed = parsedOf(item);
     const key = String(parsed.xValue);
     const count = store.categoryCounts.get(key) ?? 0;
     if (count === 0) {
@@ -622,7 +646,7 @@ export function appendRawItems(store: SeriesRawPoints, items: any[], capacity: n
   };
   const removeCategory = (item: any): void => {
     if (item === undefined) return;
-    const parsed = readGenericPoint(item, 0, { type: store.type, xField: store.xField, yField: store.yField });
+    const parsed = parsedOf(item);
     const key = String(parsed.xValue);
     const count = store.categoryCounts.get(key) ?? 0;
     if (count <= 1) {
@@ -658,6 +682,18 @@ export function appendRawItems(store: SeriesRawPoints, items: any[], capacity: n
     }
     store.categoryCounts.set(key, count - 1);
   };
+  /**
+   * 追加一项之后维护「类目序单调」（看逻辑最后两项的类目序号，O(1)）：
+   * 只有新增/淘汰两头动过、序号顺序不变时它才保持 true；保守——一旦 false 不再翻回。
+   */
+  const noteCategoryMonotonic = (): void => {
+    if (!store.categoryMonotonic || store.length < 2) return;
+    const prev = parsedOf(rawItemAt(store, store.length - 2));
+    const prevSeq = store.categorySeq.get(String(prev.xValue));
+    const cur = parsedOf(rawItemAt(store, store.length - 1));
+    const curSeq = store.categorySeq.get(String(cur.xValue));
+    if (prevSeq === undefined || curSeq === undefined || curSeq < prevSeq) store.categoryMonotonic = false;
+  };
   if (store.capacity > 0) {
     for (const item of items) {
       let slot: number;
@@ -675,12 +711,15 @@ export function appendRawItems(store: SeriesRawPoints, items: any[], capacity: n
       addCategory(item);
       noteEvicted(evicted);
       noteAdded(item);
+      noteCategoryMonotonic();
     }
   } else {
     for (const item of items) {
       store.data.push(item);
+      store.length = store.data.length;
       addCategory(item);
       noteAdded(item);
+      noteCategoryMonotonic();
     }
     store.length = store.data.length;
   }
@@ -703,24 +742,41 @@ export function rawAccessors(
   store: SeriesRawPoints
 ): Pick<InternalSeries, 'pointAt' | 'xValueAt' | 'yValueAt' | 'baseAt' | 'topAt' | 'sizeAt'> {
   const option = { type: store.type, xField: store.xField, yField: store.yField };
-  const readAt = (index: number): ReturnType<typeof readGenericPoint> | null => {
+  /**
+   * 复用同一个 scratch：这些访问器在热循环里被逐点调用（`computeEffective` / 可见窗口绘制 /
+   * 命中二分），每个点 `new` 一个临时解析对象会让 1M 点的循环里堆满 100 万个短命对象。
+   * 调用方只读返回值（或在下次调用前把标量读走），不会持有 scratch 本身。
+   */
+  const scratch: { xValue: any; y: number | null; size?: number; name?: string; explicitX: boolean } = {
+    xValue: undefined,
+    y: null,
+    size: undefined,
+    name: undefined,
+    explicitX: false,
+  };
+  const readAt = (index: number): typeof scratch | null => {
     const item = rawItemAt(store, index);
     if (item === undefined && (index < 0 || index >= store.length)) return null;
-    return readGenericPoint(item, index, option);
+    return readGenericPointInto(item, index, option, scratch);
   };
   return {
     pointAt: (index: number): DataPoint => {
       const parsed = readAt(index);
       if (!parsed) return undefined as unknown as DataPoint;
+      // 先把字段拷成标量再取 raw：scratch 会被下一次 readAt 复用
+      const xValue = parsed.xValue;
+      const y = parsed.y;
+      const name = parsed.name;
+      const size = parsed.size;
       return {
         index,
-        xValue: parsed.xValue,
-        y: parsed.y,
+        xValue,
+        y,
         raw: rawItemAt(store, index),
         base: 0,
-        top: parsed.y === null ? 0 : parsed.y,
-        name: parsed.name,
-        size: parsed.size,
+        top: y === null ? 0 : y,
+        name,
+        size,
       };
     },
     xValueAt: (index: number): any => {

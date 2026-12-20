@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.30.22] - 2026-12-20
+
+### 性能 + 修复：类目轴惰性原始点的可见窗口 / raw 虚拟柱形窗口化 / xFrom 前缀别名
+
+1M 根剖面（`ice-trading-chart/scripts/profile-1m.mjs`）：K+自动量柱+MA7/25 缩放到最后 300 根的同步帧 15.8–17.5ms → **1.3–1.6ms**；只推 K 的 nocap tick 90ms → **~1ms**（append 部分）。
+
+- **`SeriesRawPoints.categoryMonotonic`**（新字段）：类目 x 是字符串时数值 `xMonotonic` 恒为 false，按 `categorySeq` 维护「逻辑 x 按类目序不降」；`buildVirtualRawPoints` / `refreshRawDomains` / `appendRawItems`（转环重建与头部淘汰）增量维护，保守只多 false；
+- **`SeriesBase`**：band 轴下用 `categoryMonotonic` 置 `xMonotonic`；`virtualVisibleWindow` 对 band 轴走 `xScale.invert → rawCategoryIndex → 类目序二分`（边界类目不在系列里时保守兜底）；新增 `effectiveTopAt / effectiveBaseAt` 按需现算虚拟系列的有效值（不再为每帧全量物化 1M 长度的 `effective`）；
+- **`BarSeries`**：`shouldDrawDense` 按**可见窗口**根数判定；`drawDense` 只扫可见窗口且列号按 x 比例尺映射（修复缩放后按全量 `i×limit/n` 聚合成全历史、渲染失真的问题）；非稠密绘制与命中只覆盖可见窗口；虚拟系列绘制不再调 `rebuildPixels()`；
+- **`withoutAliasedX`**：`xFrom` 派生系列比来源短且 raw 类目表是来源逐项前缀时仍从类目合并摘掉（类目表/前缀成立 ⇒ 合并不进新类目、顺序不变；否则退回合并）；
+- **`rawAccessors`**：共用 scratch（`readGenericPointInto`），热循环不再逐点分配解析对象；
+- 测试：新增 `tests/chart/raw-category-window.test.ts`（8 条：类目序单调 / 环增量 / xFrom 前缀 / 折线·量柱可见窗口 / 量柱环渲染取最新值）；全量 77 套 690 条通过。
+
+
 ## [0.30.21] - 2026-12-20
 
 ### 修复：percent / indexed 刻度过稀

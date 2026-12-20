@@ -1,8 +1,8 @@
 import { ChartComponent } from '../ChartComponent';
 import { roundRect } from '../Legend';
 import type { ChartTheme, SeriesType } from '../../types';
-import type { DataPoint, InternalSeries, Rect } from '../../internal';
-import { storeDomainOf } from '../../internal';
+import type { DataPoint, InternalSeries, Rect, SeriesRawPoints } from '../../internal';
+import { rawCategoryIndex, storeDomainOf } from '../../internal';
 import { chunkRangeForX, pickChunksForWindow, requestChunk } from '../../util/chunks';
 import type { SeriesChunks } from '../../util/chunks';
 import type { Scale } from '../../scale';
@@ -59,6 +59,11 @@ export abstract class SeriesBase extends ChartComponent {
   protected renderIndices: number[] | null = null;
   /** 像素 x 是否单调递增（降采样与二分查找的前提）。 */
   protected xMonotonic = true;
+  /**
+   * 惰性原始点的 **x 序列按类目序单调**（类目轴专用；见 `SeriesRawPoints.categoryMonotonic`）。
+   * 类目轴下 `xMonotonic`（数值单调）恒为 false，靠它 `virtualVisibleWindow` 才能二分出可见窗口。
+   */
+  protected categoryMonotonic = false;
   /** 第三维（气泡尺寸）的取值范围，映射到 symbolSizeRange。 */
   protected sizeExtent: [number, number] = [0, 1];
   /** 每个数据项各自的动画进度（错峰入场用），0~1。 */
@@ -436,6 +441,55 @@ export abstract class SeriesBase extends ChartComponent {
     if (t >= 1) this.fromEffective = null;
   }
 
+  /**
+   * 第 `index` 个点的有效值（动画插值后的 base / top）。
+   *
+   * 非虚拟系列读 `effective` 缓存（必要时全量算一遍）；**虚拟系列按需现算**——
+   * 1M 点的 `effective` 数组每 tick 全量重算（`computeEffective` 里逐点 `yValueAt/topAt/baseAt`）
+   * 实测 40–60ms，而一帧实际只画可见的几百根。取值口径与 `computeEffective` 逐项一致：
+   * `y === null` ⇒ NaN（断点），`top == null` ⇒ NaN，插值起点 `fromEffective` 缺失按 0。
+   */
+  protected effectiveTopAt(index: number): number {
+    const series = this.series;
+    if (!series.virtual) {
+      if (this.effective.length !== series.pointCount * 2) this.computeEffective();
+      return this.effective[index * 2 + 1];
+    }
+    if (series.yValueAt(index) === null) return NaN;
+    const targetTop = series.topAt(index);
+    if (targetTop === null || targetTop === undefined) return NaN;
+    const t = this.virtualProgressAt(index);
+    if (t >= 1) return targetTop;
+    const ft = this.fromEffective ? this.fromEffective[index * 2 + 1] : NaN;
+    const from = isFinite(ft) ? ft : 0;
+    return from + (targetTop - from) * t;
+  }
+
+  protected effectiveBaseAt(index: number): number {
+    const series = this.series;
+    if (!series.virtual) {
+      if (this.effective.length !== series.pointCount * 2) this.computeEffective();
+      return this.effective[index * 2];
+    }
+    if (series.yValueAt(index) === null) return NaN;
+    const rawBase = series.baseAt(index);
+    const targetBase = isFinite(rawBase) ? rawBase : 0;
+    const t = this.virtualProgressAt(index);
+    if (t >= 1) return targetBase;
+    const fb = this.fromEffective ? this.fromEffective[index * 2] : NaN;
+    const from = isFinite(fb) ? fb : 0;
+    return from + (targetBase - from) * t;
+  }
+
+  /** 虚拟系列第 `index` 项当前的插值进度（与 `computeEffective` 的 `itemProgress` 同一公式，但不建数组）。 */
+  private virtualProgressAt(index: number): number {
+    const p = this.progress();
+    if (p >= 1) return 1;
+    const n = this.series.pointCount;
+    if (this.stagger <= 0 || n <= 1) return p;
+    return this.progressFor(index, n);
+  }
+
   /** 数据 → 像素（带缓存）。 */
   protected rebuildPixels(force = false): void {
     /**
@@ -524,9 +578,23 @@ export abstract class SeriesBase extends ChartComponent {
   protected syncVirtualMeta(): void {
     if (this.pixels.length) this.pixels = new Float64Array(0);
     const store = storeDomainOf(this.series);
-    this.xMonotonic = !!(store && store.xMonotonic);
+    const raw = this.series.raw;
+    /**
+     * 类目轴上的惰性原始点：x 是字符串，`xMonotonic` 恒为 false（`Number('D123')` = NaN），
+     * 但类目序单调为真时可以二分可见窗口 —— 否则 1M 根下派生折线 / 量柱每帧全量扫描。
+     * 只在「当前坐标系的 x 轴确实是类目（band）比例尺」时借用它，数值单调的语义不变。
+     */
+    this.categoryMonotonic = !!(raw && raw.categoryMonotonic);
+    const band = !!(raw && this.categoryMonotonic && this.isBandAxis());
+    this.xMonotonic = band || !!(store && store.xMonotonic);
     this.renderIndices = null;
     if (store && store.sizeExtent) this.sizeExtent = store.sizeExtent;
+  }
+
+  /** 当前 x 比例尺是不是类目（band）轴。 */
+  protected isBandAxis(): boolean {
+    const scale: any = this.coord && this.coord.xScale;
+    return !!(scale && typeof scale.isBand === 'function' && scale.isBand());
   }
 
   /** 列上二分：第一个 x（数据值）≥ target 的下标。 */
@@ -567,11 +635,72 @@ export abstract class SeriesBase extends ChartComponent {
     if (!coord || !n) return { i0: 0, i1: -1 };
     if (this.series.chunks) return this.chunkWindow(this.series.chunks, coord, pad);
     if (!this.xMonotonic) return { i0: 0, i1: n - 1 };
+    /**
+     * 类目轴：x 是类目字符串，`xScale.invert(pixel)` 返回的是**类目**而不是数值。
+     * 窗口边界经 `rawCategoryIndex` 落到类目序号，再在类目序单调的 x 列上二分 ——
+     * 与数值轴同一条思路（O(log n)），窗口外的点不画。
+     */
+    if (this.isBandAxis()) {
+      const win = this.series.raw && this.categoryMonotonic ? this.bandVisibleWindow(pad, this.series.raw) : null;
+      return win || { i0: 0, i1: n - 1 };
+    }
     const edgeA = coord.xScale.invert(-pad);
     const edgeB = coord.xScale.invert(coord.plot.width + pad);
     const i0 = this.virtualLowerBound(Math.min(edgeA, edgeB));
     const i1 = this.virtualUpperBound(Math.max(edgeA, edgeB));
     return { i0: Math.max(0, i0 - 1), i1: Math.min(n - 1, i1) };
+  }
+
+  /**
+   * 类目轴（band 比例尺）上的可见下标窗口。
+   *
+   * 边界类目不在这个系列里时保守处理：右侧缺失（例如派生系列落后于主系列、还没有新类目）
+   * 视为画到末尾，左侧缺失视为从 0 开始；两头都缺失才返回 null 退回全量（正确但慢）。
+   */
+  private bandVisibleWindow(pad: number, raw: SeriesRawPoints): { i0: number; i1: number } | null {
+    const coord = this.coord;
+    if (!coord) return null;
+    const n = this.series.pointCount;
+    const left = coord.xScale.invert(-pad);
+    const right = coord.xScale.invert(coord.plot.width + pad);
+    const ordLeft = left === undefined || left === null ? -1 : rawCategoryIndex(raw, String(left));
+    const ordRight = right === undefined || right === null ? -1 : rawCategoryIndex(raw, String(right));
+    if (ordLeft < 0 && ordRight < 0) return null;
+    const lowOrd = ordLeft >= 0 ? ordLeft : 0;
+    const highOrd = ordRight >= 0 ? ordRight : Number.MAX_SAFE_INTEGER;
+    const a = Math.min(lowOrd, highOrd);
+    const b = Math.max(lowOrd, highOrd);
+    const i0 = this.rawCategoryLowerBound(raw, a);
+    const i1 = this.rawCategoryUpperBound(raw, b);
+    return { i0: Math.max(0, i0 - 1), i1: Math.min(n - 1, i1) };
+  }
+
+  /** 类目序单调的 x 列上二分：第一个类目序号 >= `ordinal` 的下标。 */
+  protected rawCategoryLowerBound(raw: SeriesRawPoints, ordinal: number): number {
+    const series = this.series;
+    let lo = 0;
+    let hi = series.pointCount;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const ord = rawCategoryIndex(raw, String(series.xValueAt(mid)));
+      if (ord < ordinal) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** 类目序单调的 x 列上二分：第一个类目序号 > `ordinal` 的下标（可能为 pointCount）。 */
+  protected rawCategoryUpperBound(raw: SeriesRawPoints, ordinal: number): number {
+    const series = this.series;
+    let lo = 0;
+    let hi = series.pointCount;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const ord = rawCategoryIndex(raw, String(series.xValueAt(mid)));
+      if (ord <= ordinal) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   /**

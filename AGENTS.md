@@ -442,6 +442,20 @@ README 的截图由 `scripts/readme-shots.mjs` 生成（同一套浏览器环境
   ③ 快照：普通形态数据还在 option 里（**能进快照**），转成环之后归存储所有、
      option 里被摘掉 → `restore()` 显式报错（与数值列系列同一条纪律）。
      门禁：`tests/chart/virtual-custom-series.test.ts`（渲染 / 命中 / 两种追加 / 环的绕回 / 快照）。
+- **类目轴上的惰性原始点也走可见窗口二分**（2026-12-20，1M 根剖面）：类目 x 是字符串，
+  `xMonotonic`（数值单调）恒为 false → `virtualVisibleWindow` 曾每帧返回全量 `[0, n-1]`，
+  派生折线 / 量柱在缩放 300 根时仍按 1M 扫描（K+量柱+MA7/25 单帧 16–20ms，纯 K 只要 1.7ms）。
+  现在 store 维护 `categoryMonotonic`（逻辑 x 按 `categorySeq` 不降；`buildVirtualRawPoints` /
+  `refreshRawDomains` / `appendRawItems` 增量维护，保守只多 false），`syncVirtualMeta` 在 band 轴上
+  借它置 `xMonotonic`，`virtualVisibleWindow` 走 `xScale.invert → rawCategoryIndex → 类目序二分`。
+  `BarSeries` 的稠密判定 / 稠密聚合 / 非稠密绘制 / 命中都只扫可见窗口（此前 `drawDense` 按全量
+  `i × limit / n` 聚合，缩放窗口下列的含义也不对）；虚拟系列的 `effective` 改为
+  `effectiveTopAt / effectiveBaseAt` 按需现算（`computeEffective` 全量 1M 每 tick 40–60ms）。
+  `rawAccessors` 共用 scratch，不再逐点分配解析对象。门禁：`tests/chart/raw-category-window.test.ts`。
+- **`xFrom` 在点数不齐时按类目前缀别名**：派生系列比来源短、且 raw `categories` 是来源的逐项前缀时
+  仍从类目合并里摘掉（前缀 ⇒ 合并不进新类目、顺序不变）；前缀不成立或等长之外的其它形状照旧退回合并
+  （1M × 2 次 `String()` + 哈希 ≈ 90ms/次）。只推 K 不推量柱/MA 不再掉进 O(N) 合并；
+  但正确做法仍是让派生系列跟着推（trading-chart 的自动量柱已跟随 K 的 `appendData`）。
 - **代价要一直保持显式**（不许静默降级）：快照里没有数据 → `restore()` 直接报错；
   `appendData` 报错（改 `setData`）；数值列系列要数值型 x（类目轴、堆叠一律抛错）、
   虚拟热力图反而要求类目轴且密度够高（太稀疏报错）。相应的门禁：
@@ -467,7 +481,8 @@ README 的截图由 `scripts/readme-shots.mjs` 生成（同一套浏览器环境
 
 1. **稠密模式不建「每根一个」的像素缓存**：柱子 100 万根时 `rebuildPixels` 要跑 5.6ms/帧，
    而稠密绘制根本用不到它（命中改按 x 比例反推下标 + 验邻域几根，
-   `pixelAt` 走虚拟系列的按需分支）。非稠密路径**一个字节都没改**。
+   `pixelAt` 走虚拟系列的按需分支）。普通系列的非稠密路径不变；**虚拟（惰性原始点）系列**
+   的稠密判定按**可见窗口**的根数算，稠密聚合 / 非稠密循环 / 命中都只扫可见窗口（2026-12-20）。
 2. **渐变只在看得见的时候建**：每根柱子 `createLinearGradient` + 2 个色停，几万根时纯浪费
    （实测 1M 根 180ms/帧）。现在柱高 < 3 设备像素就用纯色 —— 那个尺寸下渐变肉眼无差。
 3. **对比度靠聚合、不靠抽样掉极值**：柱子保留列内极值区间（尖峰不会被抽掉），
