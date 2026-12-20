@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.30.21] - 2026-12-20
+
+### 修复：percent / indexed 刻度过稀
+
+- `TransformScale.ticks()` 在百分比 / 指数空间改用 1/2/2.5/5 细梯子（原先借 LinearScale 的 1/2/5：涨跌幅跨度 1~3% 时一步 0.5%，只剩两三个刻度）；`step()` 与 `format()` 同一档距。
+- 测试：`tests/scale/transform-scale.test.ts` 补 8 档请求至少 5 个刻度断言。
+
+
 ## [0.30.20] - 2026-12-20
 
 ### 新增：数值轴比例尺 percent / indexed 与 invert
